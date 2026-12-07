@@ -6,14 +6,13 @@ Explore the lineage that pipeline.py recorded in the ML Metadata store.
   python lineage.py trace --artifact-id 7
   python lineage.py downstream    everything derived from data/train/data.csv
   python lineage.py downstream --uri data/serving/data.csv
-  python lineage.py problems      anomaly reports that found something (an MLMD filter query)
+  python lineage.py problems      anomaly reports that found something
   python lineage.py graph         draw the newest run's lineage graph to lineage_graph.png
   python lineage.py graph --run run-20261206-153000 --out my_graph.png
 """
 
 import argparse
 
-from ml_metadata.metadata_store import metadata_store
 from ml_metadata.proto import metadata_store_pb2 as mlmd_pb2
 
 import mlmd_utils as mu
@@ -171,15 +170,10 @@ def cmd_downstream(lin, args):
 
 
 def cmd_problems(lin, args):
-    query = 'type = "Anomalies" AND properties.anomaly_count.int_value > 0'
-    try:
-        options = metadata_store.ListOptions(filter_query=query)
-        reports = lin.store.get_artifacts(list_options=options)
-        print(f"MLMD filter query: {query}\n")
-    except Exception as err:  # older MLMD versions without filter queries
-        print(f"(Filter query not supported here: {err}. Filtering in Python instead.)\n")
-        reports = [a for a in lin.store.get_artifacts_by_type("Anomalies")
-                   if mu.prop(a, "anomaly_count", 0) > 0]
+    # MLMD 1.21 removed declarative filter queries (they depended on ZetaSQL),
+    # so the reports are filtered on their anomaly_count property here instead.
+    reports = [a for a in lin.store.get_artifacts_by_type("Anomalies")
+               if mu.prop(a, "anomaly_count", 0) > 0]
     if not reports:
         print("No anomaly report has found anything.")
         return
@@ -276,13 +270,13 @@ def layout(nodes, edges):
         else:
             wanted = {n: sum(row[p] for p in parents[n]) / len(parents[n]) for n in members}
             members.sort(key=lambda n: (wanted[n], nodes[n].get("order", 0), n))
-        # Keep at least one row between nodes in a layer, then re-center on the wanted rows.
+        # Keep at least one row between nodes in a layer. Nodes are only ever pushed
+        # down from the average row of their parents, so arrows don't cut through boxes.
         placed = []
         for n in members:
             placed.append(wanted[n] if not placed else max(wanted[n], placed[-1] + 1))
-        shift = (sum(wanted.values()) - sum(placed)) / len(placed)
         for n, r in zip(members, placed):
-            row[n] = r + shift
+            row[n] = r
     return depth, row
 
 

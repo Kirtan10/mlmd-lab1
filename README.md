@@ -29,10 +29,58 @@ The schema uses TFDV environments. `tips` is the label, so serving requests don'
 | `runs` | What did each run compute, reuse, or fail? | Contexts, associations |
 | `trace` | Which datasets and schema produced this anomaly report? | Recursing upstream through events |
 | `downstream` | What was derived from this dataset, and in which runs? | Recursing downstream through events, attributions |
-| `problems` | Which anomaly reports found something? | Declarative filter query on properties |
+| `problems` | Which anomaly reports found something, and from which data? | Artifact properties, recursing upstream |
 | `graph` | What does a run's lineage look like? | Executions, artifacts and events of one context |
 
+MLMD 1.21 removed declarative filter queries, which depended on ZetaSQL, so `problems` filters artifacts on their `anomaly_count` property in Python instead.
+
 **7. A data-drift experiment.** `make_drifted_serving.py` writes a copy of the serving data with three realistic upstream problems: a dropped column, a payment type the schema has never seen, and an unexpected new column. Running the pipeline on it shows that only the two serving steps are recomputed, and that `trace` and `problems` lead straight back to the bad file.
+
+## Results
+
+I ran the pipeline three times against the same metadata store. This is the output of `python lineage.py runs`:
+
+```
+Run                    Status     Computed  Cached  Failed Anomalies  Note
+--------------------------------------------------------------------------
+run-20261206-222802    COMPLETED         6       0       0         2  baseline
+run-20261206-222918    COMPLETED         0       6       0         2  rerun, nothing changed
+run-20261206-222940    COMPLETED         2       4       0         5  drifted serving data
+```
+
+**Baseline.** The eval data has two anomalies. `company` has cab companies that never appear in the training data, and `payment_type` has the value `Prcard`, which the schema doesn't know. The serving data passes with no anomalies, because the schema doesn't expect the `tips` label in the `SERVING` environment.
+
+**Rerun.** Every dataset was recognized by its SHA-256 fingerprint, and every step found a completed execution with identical inputs. All six steps were reused and recorded as `CACHED`.
+
+**Drifted serving data.** Only the two steps that depend on the serving data ran again. The other four were reused from earlier runs. The serving validator found one anomaly for each problem the drift script introduced:
+
+```
+serving  3 anomalies
+  - payment_type: Unexpected string values
+  - surge_multiplier: New column
+  - trip_start_day: Column dropped
+```
+
+In the run's lineage graph from `python lineage.py graph`, solid blue boxes are steps that ran and dashed boxes are steps reused from the cache:
+
+![Lineage graph of the drifted run](lineage_graph.png)
+
+`python lineage.py trace` follows the serving anomaly report back to the raw data it came from. The serving statistics lead to the drifted file, and the schema leads to the training data from the first run:
+
+```
+Anomalies #12 (serving, 3 anomalies)  outputs/run-20261206-222940/serving_anomalies.pbtxt
+  <- made by ExampleValidator #18 [COMPLETE] in run-20261206-222940
+    statistics: Statistics #11 (serving)  outputs/run-20261206-222940/serving_stats.pbtxt
+      <- made by StatisticsGen #15 [COMPLETE] in run-20261206-222940
+        examples: DataSet #10 (serving, v1, 100 rows, sha256 79ce4104)  data/serving_drifted/data.csv
+    schema: Schema #7 (v1, 18 features)  outputs/run-20261206-222802/schema.pbtxt
+      <- made by SchemaGen #4 [COMPLETE] in run-20261206-222802
+        statistics: Statistics #4 (train)  outputs/run-20261206-222802/train_stats.pbtxt
+          <- made by StatisticsGen #1 [COMPLETE] in run-20261206-222802
+            examples: DataSet #1 (train, v1, 10,000 rows, sha256 8876d344)  data/train/data.csv
+```
+
+In a real system, this is how you would find which upstream data caused a bad validation result.
 
 ## Files
 
@@ -42,6 +90,7 @@ The schema uses TFDV environments. `tips` is the label, so serving requests don'
 | `lineage.py` | Queries the lineage and draws the graph |
 | `mlmd_utils.py` | Shared store connection, type definitions and helpers |
 | `make_drifted_serving.py` | Creates the drifted serving data for the experiment |
+| `lineage_graph.png` | Lineage graph of the drifted-data run |
 | `C2_W3_Lab_1_MLMetadata.ipynb` | The original lab notebook, unchanged |
 | `schema.pbtxt` | The schema produced by the original notebook, kept for reference |
 | `data/` | Chicago Taxi train (10,000 rows), eval (5,000 rows) and serving (100 rows, no `tips`) data |
